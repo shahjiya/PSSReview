@@ -1,0 +1,855 @@
+---
+title: "Review_OR_calculations"
+output:
+  pdf_document: default
+  html_document: default
+date: "2025-11-19"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## R Markdown
+
+This is an R Markdown document. Markdown is a simple formatting syntax for authoring HTML, PDF, and MS Word documents. For more details on using R Markdown see <http://rmarkdown.rstudio.com>.
+
+When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
+
+```{r cars}
+library(readr)
+library(readxl)
+library(metafor)
+library(dplyr)
+library(car)
+library(ggplot2)
+```
+
+## Load Files
+
+You can also embed plots, for example:
+
+```{r pressure, echo=FALSE}
+OR_needed_df <- read_excel("~/OneDrive - University of Toronto/CAMH copy/systematic_review_papers-mac/OR_calculations_sheet.xlsx")
+studies_w_OR <- read_excel("~/OneDrive - University of Toronto/CAMH copy/systematic_review_papers-mac/pss_effects.xlsx")
+
+ALL_OR_combined <- read_xlsx("~/OneDrive - University of Toronto/CAMH copy/systematic_review_papers-mac/Dec_OR_Results.xlsx")
+```
+
+Compute OR from the raw counts fo studies without them
+
+```{r}
+### Compute effect sizes (Odds Ratios) from raw 2x2 counts
+# escalc automatically calculates:
+# yi = log(OR)
+# vi = variance of log(OR)
+# and applies continuity correction if needed (add=0.5)
+es <- escalc(
+  measure = "OR",
+  ai = PSS_Dx,
+  bi = PSS_NoDx,
+  ci = NoPSS_Dx,
+  di = NoPSS_NoDx,
+  data = OR_needed_df,
+  add = 0.5,
+  to = "only0" # handles zero cells
+)
+
+### Add OR and CI columns for convenience
+es$OR      <- exp(es$yi)
+es$CI_low  <- exp(es$yi - 1.96 * sqrt(es$vi))
+es$CI_high <- exp(es$yi + 1.96 * sqrt(es$vi))
+
+### View results
+print(es[, c("Study", "OR", "CI_low", "CI_high")])
+
+```
+Combine the ORs from studies that already have them
+
+```{r}
+OR_filtered_df <- filter(studies_w_OR, EffectType == "OR")
+
+OR_filtered_df_newcol <- OR_filtered_df %>% 
+  rename(
+    OR = Effect,
+    CI_low  = LowerCI,
+    CI_high = UpperCI,
+    Outcome.Type = `Outcome Type`,
+    Symptom.Type = Symptom
+  )
+
+OR_df_combined <- bind_rows(
+  es %>% select(Study, Symptom.Type, Outcome.Type, OR, CI_low, CI_high),
+  OR_filtered_df_newcol %>% select(Study, Symptom.Type, Outcome.Type, OR, CI_low, CI_high)
+)
+
+write_csv(OR_df_combined,"~/Documents/systematic_review_papers/Dec_OR_Results.csv")
+```
+
+Calculate pooled ORs ad create forest plots
+
+```{r}
+ALL_OR_combined <- ALL_OR_combined %>% 
+  rename(
+    CI_low  = `Lower CI`,
+    CI_high = `Upper CI`,
+    Outcome.Type = `Outcome Type`
+  )
+
+```
+## Calculate pooled ORs for 
+
+```{r}
+
+pool_or_within_study <- function(data,
+                                 study_id,
+                                 study_col = "Study",
+                                 or_col = "OR",
+                                 lower_col = "CI_low",
+                                 upper_col = "CI_high") {
+
+  data %>%
+    filter(.data[[study_col]] == study_id) %>%
+    mutate(
+      logOR = log(.data[[or_col]]),
+      SE = (log(.data[[upper_col]]) - log(.data[[lower_col]])) / (2 * 1.96),
+      weight = 1 / SE^2
+    ) %>%
+    summarise(
+      Study = study_id,
+      logOR_pooled = sum(weight * logOR) / sum(weight),
+      SE_pooled = sqrt(1 / sum(weight))
+    ) %>%
+    mutate(
+      OR_pooled = exp(logOR_pooled),
+      CI_lower = exp(logOR_pooled - 1.96 * SE_pooled),
+      CI_upper = exp(logOR_pooled + 1.96 * SE_pooled)
+    )
+}
+
+studies_to_pool <- c(
+  "Calkins_1",
+  "Fisher",
+  "Gooding",
+  "Poulton_combined",
+  "Giocondo",
+  "Rossler",
+  "Rossler_SUD", 
+  "Bechtold"
+)
+
+ALL_OR_pooled_within <- studies_to_pool %>%
+  lapply(pool_or_within_study, data = ALL_OR_combined) %>%
+  bind_rows()
+
+write_csv(
+  ALL_OR_pooled_within,
+  "~/Documents/systematic_review_papers/pooled_ORs.csv"
+)
+
+```
+
+
+```{r}
+ALL_OR_combined_filtered <- ALL_OR_combined %>%
+  mutate(
+    yi  = log(OR),
+    sei = (log(CI_high) - log(CI_low)) / (2 * 1.96),
+    vi  = sei^2
+  )
+
+## Overall pooled ORs
+res_all <- rma(yi = yi, sei = sei, data = ALL_OR_combined_filtered, method = "REML")
+res_all
+
+exp(res_all$b)      # pooled OR
+exp(res_all$ci.lb)  # lower CI
+exp(res_all$ci.ub)  # upper CI
+
+## Pooled OR for Psychotic disorders only
+
+df_psychotic <- ALL_OR_combined_filtered %>%
+  filter(Outcome.Type %in% c("Psychotic disorder")) %>%
+  filter(!Study %in% c("Cannon", "Poulton_combined", "Fisher", "McGrath", "Denissoff")) %>%
+  mutate(
+    Study = dplyr::recode(
+      Study,
+      "Calkins_1"   = "Calkins",
+      "Dominguez_1"     = "Dominguez",
+      .default = Study   # ← critical
+    )
+  )
+
+res_psychotic <- rma(yi = yi, sei = sei, data = df_psychotic, method = "REML")
+res_psychotic
+
+exp(res_psychotic$b)
+exp(res_psychotic$ci.lb)
+exp(res_psychotic$ci.ub)
+
+## Pooled OR for mental disorders only
+
+df_mental <- ALL_OR_combined_filtered %>%
+  filter(Outcome.Type %in% c("Mental disorder", "Psychotic disorder")) %>%
+  filter(!Study %in% c("Calkins_1","Gooding", "Poulton_combined","Denissoff", "Fisher", "O'Hare","Cannon","Poulton_pooled", "Coughlan_1", "McGrath", "Palomaki")) %>%
+    mutate(
+    Study = dplyr::recode(
+      Study,
+      "Calkins_pooled"   = "Calkins",
+      "Giocondo_pooled" = "Giocondo",
+      "Denissoff_pooled" = "Denissoff",
+      "Gooding_pooled"  = "Gooding",
+      "Dominguez_1"     = "Dominguez",
+      "Fisher_pooled"   = "Fisher",
+      "Rossler_pooled"  = "Rossler",
+      "Dhossche_pooled" = "Dhossche",
+      .default = Study   # ← critical
+    )
+  )
+
+
+res_mental <- rma(yi = yi, sei = sei, data = df_mental, method = "REML")
+res_mental
+
+exp(res_mental$b)
+exp(res_mental$ci.lb)
+exp(res_mental$ci.ub)
+
+## Pooled OR for different follow up times
+
+df_mental <- ALL_OR_combined_filtered %>%
+  filter(Outcome.Type %in% c("Mental disorder", "Psychotic disorder")) %>%
+  filter(!Study %in% c("Calkins_1", "Denissoff", "O'Hare", "Gooding", "Poulton_combined", "Coughlan_1", "Cannon", "Poulton_pooled", "McGrath", "Palomaki")) %>%
+filter(Follow_up_time < 10)
+
+res_mental <- rma(yi = yi, sei = sei, data = df_mental, method = "REML")
+res_mental
+
+exp(res_mental$b)
+exp(res_mental$ci.lb)
+exp(res_mental$ci.ub)
+
+## Pooled OR for community only
+
+df_community <- ALL_OR_combined_filtered %>%
+  filter(`Sample_type` == "Community") %>%
+  filter(Outcome.Type %in% c("Mental disorder", "Psychotic disorder")) %>%
+  filter(!Study %in% c("Calkins_1","Gooding", "Poulton_combined","Denissoff", "Fisher", "O'Hare","Cannon","Poulton_pooled", "Coughlan_1", "McGrath", "Palomaki", "Zammit")) %>%
+    mutate(
+    Study = dplyr::recode(
+      Study,
+      "Calkins_pooled"   = "Calkins",
+      "Giocondo_pooled" = "Giocondo",
+      "Denissoff_pooled" = "Denissoff",
+      "Gooding_pooled"  = "Gooding",
+      "Dominguez_1"     = "Dominguez",
+      "Fisher_pooled"   = "Fisher",
+      "Rossler_pooled"  = "Rossler",
+      .default = Study   # ← critical
+    )
+  )
+
+res_community <- rma(yi = yi, sei = sei, data = df_community, method = "REML")
+res_community
+
+exp(res_community$b)
+exp(res_community$ci.lb)
+exp(res_community$ci.ub)
+
+## Pooled OR for help seeking only
+
+df_help <- ALL_OR_combined_filtered %>%
+  filter(`Sample_type` == "Help-seeking") %>%
+  filter(Outcome.Type %in% c("Mental disorder", "Psychotic disorder")) %>% 
+  filter(!Study %in% c("Tandon"))
+
+res_help <- rma(yi = yi, sei = sei, data = df_help, method = "REML")
+res_help
+
+exp(res_help$b)
+exp(res_help$ci.lb)
+exp(res_help$ci.ub)
+
+## Pooled OR for Anxiety disorders only
+
+df_anxiety <- ALL_OR_combined_filtered %>%
+  filter(Outcome.Type %in% c("Anxiety", "PTSD", "Social Phobia")) %>%
+  filter(!(Study == "Dhossche" & Outcome.Type == "Social Phobia")) %>%
+  filter(!(Study == "Fisher" & Outcome.Type == "PTSD"))
+
+res_anxiety <- rma(yi = yi, sei = sei, data = df_anxiety, method = "REML")
+res_anxiety
+
+exp(res_anxiety$b)
+exp(res_anxiety$ci.lb)
+exp(res_anxiety$ci.ub)
+
+## Pooled OR for Substance use disorders only
+
+df_SUD <- ALL_OR_combined_filtered %>%
+  filter(Outcome.Type %in% c("Subtance Use", "Alcohol Dependence", "Substance Use", "Substance use", "Alcohol Abuse")) %>%
+  filter(!Study %in% c("Calkins_Alcohol_Use"))
+
+res_SUD <- rma(yi = yi, sei = sei, data = df_SUD, method = "REML")
+res_SUD
+
+exp(res_SUD$b)
+exp(res_SUD$ci.lb)
+exp(res_SUD$ci.ub)
+
+## Pooled OR for depression disorders only
+
+df_depression <- ALL_OR_combined_filtered %>%
+  filter(Outcome.Type %in% c("Depressive", "Major Depression", "Depression"))
+
+res_depression <- rma(yi = yi, sei = sei, data = df_depression, method = "REML")
+res_depression
+
+exp(res_depression$b)
+exp(res_depression$ci.lb)
+exp(res_depression$ci.ub)
+
+# emergent mental health diagnosis
+df_emerg <- ALL_OR_combined_filtered %>%
+  filter(Outcome.Type %in% c("Mental disorder", "Psychotic disorder")) %>%
+  filter(!Study %in% c("Calkins_1","Gooding", "Poulton_combined","Denissoff", "Fisher", "O'Hare","Cannon","Poulton_pooled", "Coughlan_1", "McGrath", "Palomaki", "Carey", "Denissoff_pooled","Gregersen", "Dhossche_pooled", "Tandon", "Zammit")) 
+
+res_emerg <- rma(yi = yi, sei = sei, data = df_emerg, method = "REML")
+res_emerg
+
+exp(res_emerg$b)
+exp(res_emerg$ci.lb)
+exp(res_emerg$ci.ub)
+
+## PAF for psychotic disorder
+df_psychotic_paf <- ALL_OR_combined_filtered %>%
+  filter(Outcome.Type %in% c("Psychotic disorder")) %>%
+  filter(!Study %in% c("Cannon", "O'Hare", "Fisher", "McGrath", "Palomaki", "Tandon", "Gooding")) %>%
+  mutate(
+    Study = dplyr::recode(
+      Study,
+      "Calkins_1"   = "Calkins",
+      "Dominguez_1"     = "Dominguez",
+      .default = Study   # ← critical
+    )
+  )
+
+res_psychotic_paf <- rma(yi = yi, sei = sei, data = df_psychotic_paf, method = "REML")
+res_psychotic_paf
+
+exp(res_psychotic_paf$b)
+exp(res_psychotic_paf$ci.lb)
+exp(res_psychotic_paf$ci.ub)
+
+```
+## Check for outliers and influential studies
+
+```{r}
+fit_mental <- rma(yi, vi, data = df_mental, method = "REML")
+exp(fit_mental$b) #Pooled OR results as a reminder
+
+inf_mental <- influence(fit_mental)
+plot(inf_mental, plotdfb = TRUE)
+
+rstudent(fit_mental)
+
+fit_mental_leave1 <- leave1out(fit_mental)
+print(fit_mental_leave1)
+
+# Transform the estimates from log(OR) to OR
+fit_mental_leave1$estimate <- exp(fit_mental_leave1$estimate)
+fit_mental_leave1$ci.lb   <- exp(fit_mental_leave1$ci.lb)
+fit_mental_leave1$ci.ub   <- exp(fit_mental_leave1$ci.ub)
+
+```
+
+## Check for outliers and influential studies for psychotic disorders outcomes as the outcome
+
+```{r}
+fit_psychotic <- rma(yi, vi, data = df_psychotic, method = "REML")
+exp(fit_psychotic$b) #Pooled OR results as a reminder
+
+inf_psychotic <- influence(fit_psychotic)
+plot(inf_psychotic, plotdfb = TRUE)
+
+rstudent(fit_psychotic)
+
+fit_psychotic_leave1 <- leave1out(fit_psychotic)
+print(fit_psychotic_leave1)
+
+# Transform the estimates from log(OR) to OR
+fit_psychotic_leave1$estimate <- exp(fit_psychotic_leave1$estimate)
+fit_psychotic_leave1$ci.lb   <- exp(fit_psychotic_leave1$ci.lb)
+fit_psychotic_leave1$ci.ub   <- exp(fit_psychotic_leave1$ci.ub)
+
+```
+
+## Run sensitivity analysis by removing influential studies
+
+```{r}
+# Remove Zammit (Study 8)
+sens_df_mental_8 <- df_mental %>%
+  filter(Study != "Zammit")
+
+res_sens_mental_8 <- rma(yi = yi, sei = sei, data = sens_df_mental_8, method = "REML")
+res_sens_mental_8
+
+exp(res_sens_mental_8$b)
+exp(res_sens_mental_8$ci.lb)
+exp(res_sens_mental_8$ci.ub)
+
+# Remove Tandon (Study 4)
+sens_df_mental_4 <- df_mental %>%
+  filter(Study != "Tandon")
+
+res_sens_mental_4 <- rma(yi = yi, sei = sei, data = sens_df_mental_4, method = "REML")
+res_sens_mental_4
+
+exp(res_sens_mental_4$b)
+exp(res_sens_mental_4$ci.lb)
+exp(res_sens_mental_4$ci.ub)
+
+# Remove Zammit (Study 8) and Tandon (Study 4)
+
+sens_df_mental_4_8 <- df_mental %>%
+  filter(!Study %in% c("Tandon", "Zammit")) %>%
+  mutate(
+    Study = dplyr::recode(
+      Study,
+      "Calkins_pooled"   = "Calkins",
+      "Giocondo_pooled" = "Giocondo",
+      "Gooding_pooled"  = "Gooding",
+      "Dominguez_1"     = "Dominguez",
+      "Fisher_pooled"   = "Fisher",
+      "Rossler_pooled"  = "Rossler",
+      "Dhossche_pooled"  = "Dhossche",
+      .default = Study   # ← critical
+    )
+  )
+
+res_sens_mental_4_8 <- rma(yi = yi, sei = sei, data = sens_df_mental_4_8, method = "REML")
+res_sens_mental_4_8
+
+exp(res_sens_mental_4_8$b)
+exp(res_sens_mental_4_8$ci.lb)
+exp(res_sens_mental_4_8$ci.ub)
+
+ ## Pooled OR for Psychotic disorders only
+
+sens_df_psychotic <- ALL_OR_combined_filtered %>%
+  filter(Outcome.Type %in% c("Psychotic disorder")) %>%
+  filter(!Study %in% c("Cannon", "Poulton_combined", "Fisher", "McGrath", "Denissoff", "Tandon", "Gooding")) %>%
+  mutate(
+    Study = dplyr::recode(
+      Study,
+      "Calkins_1"   = "Calkins",
+      "Dominguez_1"     = "Dominguez",
+      .default = Study   # ← critical
+    )
+  )
+
+res_sens_df_psychotic <- rma(yi = yi, sei = sei, data = sens_df_psychotic, method = "REML")
+res_sens_df_psychotic
+
+exp(res_sens_df_psychotic$b)
+exp(res_sens_df_psychotic$ci.lb)
+exp(res_sens_df_psychotic$ci.ub)
+
+## papers used for PAF
+df_paf <- ALL_OR_combined_filtered %>%
+  filter(Outcome.Type %in% c("Mental disorder", "Psychotic disorder")) %>%
+  filter(!Study %in% c("Calkins_1","Gooding", "Poulton_combined","Denissoff", "Fisher", "O'Hare","Cannon","Poulton_pooled", "Coughlan_1", "McGrath", "Palomaki", "Giocondo_pooled", "Gregersen", "Rossler_pooled", "Carey", "Denissoff_pooled", "Gregerson", "Dhossche_pooled", "Tandon"))
+
+res_paf <- rma(yi = yi, sei = sei, data = df_paf, method = "REML")
+res_paf
+
+exp(res_paf$b)
+exp(res_paf$ci.lb)
+exp(res_paf$ci.ub)
+
+```
+## Check for publication bias
+
+```{r}
+# Q-Q plot to check normality
+qqnorm(fit_mental,label="out", main = "Random-Effects Model")
+
+fit_mental_wo_outliers <- rma(yi, vi, data = sens_df_psychotic, method = "REML")
+
+# publication bias tests 
+# funnel plots # 500 width
+funnel(fit_mental, main = "Random-Effects Model")
+funnel(fit_mental_wo_outliers, main = "Random-Effects Model")
+
+#Aesthetic Funnel plot
+
+funnel(fit_mental_wo_outliers, main = "Funnel Plot of Psychotic Disorders as Outcome", slab=paste(Study, Year, sep=", "), atransf=exp, level=c(90, 95, 99), shade=c("white", "gray55", "gray75"),legend=TRUE, cex = 0.75)
+
+# Egger's regression test for funnel plot assymetry
+# One may be able to detect such asymmetry by testing whether the observed outcomes (or residuals from a model with moderators) 
+# are related to their corresponding sampling variances, standard errors (the default, "sei"), or more simply, sample sizes
+regtest(fit_mental, model="rma", predictor = "sei")
+regtest(fit_mental_wo_outliers, model="rma")
+
+trim_fill <- trimfill(fit_mental_wo_outliers)
+
+exp(trim_fill$b)
+exp(trim_fill$ci.lb)
+exp(trim_fill$ci.ub)
+```
+
+## Meta regression
+
+```{r}
+
+# Random-effects meta-regression
+fit_age_reg <- rma(yi, vi, mods = ~ Age + Follow_up_time + QA + Sample_size, data = sens_df_psychotic, method = "REML", test = "knha")
+summary(fit_age_reg)
+exp(fit_age_reg$b)
+
+Age + Follow_up_time + Sample_size + QA
+
+fit_PSS_reg <- rma(yi, vi, mods = ~factor(PSS_assessment_type), data = sens_df_psychotic, method = "REML")
+summary(fit_PSS_reg)
+exp(fit_PSS_reg$b)
+
+fit_community_reg <- rma(yi, vi, mods = ~factor(Sample_type), data = sens_df_psychotic, method = "REML")
+summary(fit_community_reg)
+exp(fit_community_reg$b)
+
+fit_outcome_reg <- rma(yi, vi, mods = ~factor(Outcome.Type), data = sens_df_mental_4_8, method = "REML")
+summary(fit_outcome_reg)
+exp(fit_outcome_reg$b)
+```
+
+## Forest plot
+
+```{r}
+
+## Forest plot of all studies
+forest(res_all,
+       slab = ALL_OR_combined_filtered$Author,
+       xlab = "Odds Ratio",
+       atransf = exp)
+
+## Forest plot of psychotic disorders
+forest(res_psychotic,
+       slab = df_psychotic$Study,
+       xlab = "Odds Ratio",
+       atransf = exp)
+
+## Forest plot of all mental disorders
+forest(res_mental,
+       slab = df_mental$Study,
+       xlab = "Odds Ratio",
+       atransf = exp)
+
+## Forest plot of community
+forest(res_community,
+       slab = df_community$Study,
+       xlab = "Odds Ratio",
+       atransf = exp)
+
+## Forest plot of help
+forest(res_help,
+       slab = df_help$Study,
+       xlab = "Odds Ratio",
+       atransf = exp)
+
+## Forest plot of anxiety
+forest(res_anxiety,
+       slab = df_anxiety$Study,
+       xlab = "Odds Ratio",
+       atransf = exp)
+
+## Forest plot of SUD
+forest(res_SUD,
+       slab = df_SUD$Study,
+       xlab = "Odds Ratio",
+       atransf = exp)
+
+## Forest plot of depression
+forest(res_depression,
+       slab = df_depression$Study,
+       xlab = "Odds Ratio",
+       atransf = exp)
+
+png("forest_psychotic.png", width = 2500, height = 1500, res = 300)
+forest(res_psychotic,
+       slab = df_psychotic$Author,
+       xlab = "Odds Ratio",
+       atransf = exp)
+dev.off()
+
+png("forest_mental.png", width = 2000, height = 1500, res = 300)
+forest(res_mental,
+       slab = df_mental$Author,
+       xlab = "Odds Ratio",
+       atransf = exp)  # your model, e.g. res <- rma(...)
+dev.off()
+
+png("forest_help.png", width = 2000, height = 1500, res = 300)
+forest(res_help,
+       slab = df_help$Author,
+       xlab = "Odds Ratio",
+       atransf = exp)
+dev.off()
+
+png("forest_community.png", width = 2000, height = 1500, res = 300)
+forest(res_community,
+       slab = df_community$Author,
+       xlab = "Odds Ratio",
+       atransf = exp)  # your model, e.g. res <- rma(...)
+dev.off()
+
+```
+```{r}
+
+
+df <- df %>%
+  mutate(
+    logOR = log(OR),
+    SE = (log(CI_upper) - log(CI_lower)) / (2 * 1.96)
+  )
+
+pooled_results <- df %>%
+  group_by(study_id) %>% 
+  summarise(
+    pooled_logOR = mean(logOR, na.rm = TRUE),
+    pooled_SE = mean(SE, na.rm = TRUE)
+  ) %>%
+  mutate(
+    pooled_OR = exp(pooled_logOR),
+    CI_lower = exp(pooled_logOR - 1.96 * pooled_SE),
+    CI_upper = exp(pooled_logOR + 1.96 * pooled_SE)
+  )
+
+```
+
+
+## Create histograms for the studies
+
+```{r}
+ALL_OR_combined_37 <- ALL_OR_combined %>%
+  distinct(Study, .keep_all = TRUE)
+
+jpeg("~/Documents/systematic_review_papers/baseline_age_histogram.jpg", width = 1200, height = 900, res = 150)
+
+hist(df_mental$`Age`,
+     main = "Distribution of Average Baseline Age",
+     xlab = "Age",
+     ylab = "Frequency",
+     col = "#1B9E9E",     # or any color you prefer
+     border = "white")       # optional: changes bar borders
+
+qqPlot(df_mental$`Age`)
+
+dev.off()
+
+jpeg("~/Documents/systematic_review_papers/followup_time_histogram.jpg", width = 1200, height = 900, res = 150)
+
+hist(df_mental$`Follow_up_time`,
+     main = "Distribution of Average Follow Up Time (Years)",
+     xlab = "Average Follow Up Time (Years)",
+     ylab = "Frequency",
+     col = "#FF8C00",     # or any color you prefer
+     border = "white")       # optional: changes bar borders
+
+qqPlot(df_mental$`Follow_up_time`)
+
+dev.off()
+```
+
+## Create Publication Ready Forest Plots
+
+```{r}
+#Create 'cite' vector by merging author and year columns
+res_sens_mental_4_8 <- rma(yi = yi, sei = sei, data = sens_df_mental_4_8, method = "REML")
+res_sens_mental_4_8
+
+png(filename="~/Downloads/forest_plot_mental.png", res=350, width=3000, height=2000)
+forest(res_sens_mental_4_8, slab = paste(sens_df_mental_4_8$Study, sens_df_mental_4_8$Year, sep = ", "),
+       main = "Mental Health Disorder", xlab = "Odds Ratio", mlab = "Summary (Random-Effects)", atransf = exp, alim=c(-1,4), order="obs", addpred=TRUE)
+dev.off()
+
+png(filename="~/Downloads/forest_plot_mental_outliers.png", res=350, width=3000, height=2000)
+forest(res_mental, slab = paste(df_mental$Study, df_mental$Year, sep = ", "),
+      main = "Mental Health Disorder", xlab = "Odds Ratio", mlab = "Summary (Random-Effects)", atransf = exp, alim=c(-1,4), order="obs", addpred=TRUE, shade = Study %in% c("Zammit", "Tandon"))
+dev.off()
+
+## Psychotic Disorder plots
+res_sens_psychotic <- rma(yi = yi, sei = sei, data = sens_df_psychotic, method = "REML")
+res_sens_psychotic
+
+png(filename="~/Downloads/forest_plot_psychotic.png", res=350, width=3000, height=1800)
+forest(res_sens_psychotic, slab = paste(sens_df_psychotic$Study, sens_df_psychotic$Year, sep = ", "),
+       main = "Psychotic Disorder", xlab = "Odds Ratio", mlab = "Summary (Random-Effects)", atransf = exp, alim=c(-1,4), order="obs", addpred=TRUE)
+dev.off()
+
+png(filename="~/Downloads/forest_plot_psychotic_outlier.png", res=350, width=3000, height=1800)
+forest(res_psychotic, slab = paste(df_psychotic$Study, df_psychotic$Year, sep = ", "),
+       main = "Psychotic Disorder", xlab = "Odds Ratio", mlab = "Summary (Random-Effects)", atransf = exp, alim=c(-1,4), order="obs", addpred=TRUE, shade = Study %in% c("Gooding", "Tandon"))
+dev.off()
+```
+## Sub group analysis
+
+```{r}
+
+# Sub group analysis of under 14 
+df_under_14 <- sens_df_psychotic %>%
+  filter(Age < 14)
+
+res_under_14 <- rma(yi = yi, sei = sei, data = df_under_14, method = "REML")
+res_under_14
+
+exp(res_under_14$b)
+exp(res_under_14$ci.lb)
+exp(res_under_14$ci.ub)
+
+# Sub group analysis of above 14 
+
+df_above_14 <- sens_df_psychotic %>%
+  filter(Age >= 14)
+
+res_above_14 <- rma(yi = yi, sei = sei, data = df_above_14, method = "REML")
+res_above_14
+
+exp(res_above_14$b)
+exp(res_above_14$ci.lb)
+exp(res_above_14$ci.ub)
+
+# Sub group analysis of PSS interview
+
+df_interview <- sens_df_psychotic %>%
+  filter(PSS_assessment_type %in% c("Interview", "Both"))
+
+res_interview <- rma(yi = yi, sei = sei, data = df_interview, method = "REML")
+res_interview
+
+exp(res_interview$b)
+exp(res_interview$ci.lb)
+exp(res_interview$ci.ub)
+
+# Sub group analysis of PSS self report 
+
+df_self_report <- sens_df_psychotic %>%
+  filter(PSS_assessment_type == "Self-Report")
+
+res_self_report <- rma(yi = yi, sei = sei, data = df_self_report, method = "REML")
+res_self_report
+
+exp(res_self_report$b)
+exp(res_self_report$ci.lb)
+exp(res_self_report$ci.ub)
+
+# Sub group analysis of follow up time period under 10 years
+
+df_under_10 <- sens_df_psychotic %>%
+  filter(Follow_up_time < 10)
+
+res_under_10 <- rma(yi = yi, sei = sei, data = df_under_10, method = "REML")
+res_under_10
+
+exp(res_under_10$b)
+exp(res_under_10$ci.lb)
+exp(res_under_10$ci.ub)
+
+# Sub group analysis of follow up time period above 10 years
+
+df_above_10 <- sens_df_psychotic %>%
+  filter(Follow_up_time >= 10)
+
+res_above_10 <- rma(yi = yi, sei = sei, data = df_above_10, method = "REML")
+res_above_10
+
+exp(res_above_10$b)
+exp(res_above_10$ci.lb)
+exp(res_above_10$ci.ub)
+
+# Help-seeking sample
+
+df_help <- sens_df_psychotic %>%
+  filter(Sample_type == "Help-seeking")
+
+res_above_10 <- rma(yi = yi, sei = sei, data = df_help, method = "REML")
+res_above_10
+
+exp(res_above_10$b)
+exp(res_above_10$ci.lb)
+exp(res_above_10$ci.ub)
+
+# Community sample
+
+df_community <- sens_df_psychotic %>%
+  filter(Sample_type == "Community")
+
+res_above_10 <- rma(yi = yi, sei = sei, data = df_community, method = "REML")
+res_above_10
+
+exp(res_above_10$b)
+exp(res_above_10$ci.lb)
+exp(res_above_10$ci.ub)
+```
+
+Create bubble plots
+
+```{r}
+# Random-effects meta-regression
+fit_age_reg <- rma(yi, vi, mods = ~ QA, data = sens_df_psychotic, method = "REML", test = "knha")
+summary(fit_age_reg)
+exp(fit_age_reg$b)
+
+sens_df_psychotic$logOR <- log(sens_df_psychotic$OR)
+
+sens_df_psychotic$weights <- 1/sens_df_psychotic$vi
+# Specify basic plot, mapping sex to the x-axis, effect size 'd' to the y-axis,
+# and 'weights' to the weight parameter.
+ggplot(sens_df_psychotic, aes(x = QA, y = logOR, size = weights)) +
+  geom_point(shape = 1) + # Add scatter
+  geom_abline(intercept = fit_age_reg$b[1], slope = fit_age_reg$b[2]) +
+  labs(
+    title = "Meta-Regression of Effect Size by Sample Size",
+    x = "Quality Assessment",
+    y = "Log OR",
+  ) + 
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 16),
+    legend.position = "none",
+    axis.text = element_text(size = 12),
+    axis.title = element_text(size = 14, face = "bold"),
+    axis.line = element_line(color = "black"),
+    panel.grid = element_blank()
+  )
+  
+ggsave("~/Downloads/meta_regression_QA.png",
+       width = 10,
+       height = 7,
+       dpi = 300)
+
+```
+
+```{r}
+OR_needed_df
+
+#clinical + rule out lifetime disorders
+
+OR <- 3.351887
+P0 <- 0.05
+
+RR <- OR / ((1 - P0) + (P0 * OR))
+
+RR
+
+OR <- 3.002778
+p <- 0.291808
+
+PAF <- (p * (OR - 1)) /
+       (1 + p * (OR - 1))
+
+PAF
+
+## for mental health disorders = 0.3898951, k = 11
+## for psychotic disorders = 0.4069855, k=10
+```
+
