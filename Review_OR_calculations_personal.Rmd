@@ -10,12 +10,6 @@ date: "2025-11-19"
 knitr::opts_chunk$set(echo = TRUE)
 ```
 
-## R Markdown
-
-This is an R Markdown document. Markdown is a simple formatting syntax for authoring HTML, PDF, and MS Word documents. For more details on using R Markdown see <http://rmarkdown.rstudio.com>.
-
-When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
-
 ```{r cars}
 library(readr)
 library(readxl)
@@ -25,18 +19,16 @@ library(car)
 library(ggplot2)
 ```
 
-## Load Files
-
-You can also embed plots, for example:
+## Load files for studies with ORs, those without ORs that needed to be calculated and then the final combined file to re run analysis
 
 ```{r pressure, echo=FALSE}
-OR_needed_df <- read_excel("~/OneDrive - University of Toronto/CAMH copy/systematic_review_papers-mac/OR_calculations_sheet.xlsx")
-studies_w_OR <- read_excel("~/OneDrive - University of Toronto/CAMH copy/systematic_review_papers-mac/pss_effects.xlsx")
+OR_needed_df <- read_excel("~/OR_calculations_sheet.xlsx")
+studies_w_OR <- read_excel("~/pss_effects.xlsx")
+ALL_OR_combined <- read_xlsx("~/Dec_OR_Results.xlsx")
 
-ALL_OR_combined <- read_xlsx("~/OneDrive - University of Toronto/CAMH copy/systematic_review_papers-mac/Dec_OR_Results.xlsx")
 ```
 
-Compute OR from the raw counts fo studies without them
+## Compute OR from the raw counts fo studies without them
 
 ```{r}
 ### Compute effect sizes (Odds Ratios) from raw 2x2 counts
@@ -64,7 +56,7 @@ es$CI_high <- exp(es$yi + 1.96 * sqrt(es$vi))
 print(es[, c("Study", "OR", "CI_low", "CI_high")])
 
 ```
-Combine the ORs from studies that already have them
+## Combine the ORs from studies that already have them
 
 ```{r}
 OR_filtered_df <- filter(studies_w_OR, EffectType == "OR")
@@ -83,10 +75,10 @@ OR_df_combined <- bind_rows(
   OR_filtered_df_newcol %>% select(Study, Symptom.Type, Outcome.Type, OR, CI_low, CI_high)
 )
 
-write_csv(OR_df_combined,"~/Documents/systematic_review_papers/Dec_OR_Results.csv")
+write_csv(OR_df_combined,"~/Dec_OR_Results.csv")
 ```
 
-Calculate pooled ORs ad create forest plots
+## Calculate pooled ORs and create forest plots
 
 ```{r}
 ALL_OR_combined <- ALL_OR_combined %>% 
@@ -97,7 +89,7 @@ ALL_OR_combined <- ALL_OR_combined %>%
   )
 
 ```
-## Calculate pooled ORs for 
+## Calculate pooled ORs for studies with multiple diagnoses to create one pooled mental health disorder
 
 ```{r}
 
@@ -144,11 +136,12 @@ ALL_OR_pooled_within <- studies_to_pool %>%
 
 write_csv(
   ALL_OR_pooled_within,
-  "~/Documents/systematic_review_papers/pooled_ORs.csv"
+  "~/pooled_ORs.csv"
 )
 
 ```
 
+## Calculate pooled ORs for mental health disorders and sub categories and create forest plots
 
 ```{r}
 ALL_OR_combined_filtered <- ALL_OR_combined %>%
@@ -522,7 +515,7 @@ summary(fit_outcome_reg)
 exp(fit_outcome_reg$b)
 ```
 
-## Forest plot
+## Create forest plots
 
 ```{r}
 
@@ -603,37 +596,13 @@ forest(res_community,
 dev.off()
 
 ```
-```{r}
-
-
-df <- df %>%
-  mutate(
-    logOR = log(OR),
-    SE = (log(CI_upper) - log(CI_lower)) / (2 * 1.96)
-  )
-
-pooled_results <- df %>%
-  group_by(study_id) %>% 
-  summarise(
-    pooled_logOR = mean(logOR, na.rm = TRUE),
-    pooled_SE = mean(SE, na.rm = TRUE)
-  ) %>%
-  mutate(
-    pooled_OR = exp(pooled_logOR),
-    CI_lower = exp(pooled_logOR - 1.96 * pooled_SE),
-    CI_upper = exp(pooled_logOR + 1.96 * pooled_SE)
-  )
-
-```
-
-
-## Create histograms for the studies
+## Create histograms for the studies to explore study level characteristics
 
 ```{r}
 ALL_OR_combined_37 <- ALL_OR_combined %>%
   distinct(Study, .keep_all = TRUE)
 
-jpeg("~/Documents/systematic_review_papers/baseline_age_histogram.jpg", width = 1200, height = 900, res = 150)
+jpeg("~/baseline_age_histogram.jpg", width = 1200, height = 900, res = 150)
 
 hist(df_mental$`Age`,
      main = "Distribution of Average Baseline Age",
@@ -646,7 +615,7 @@ qqPlot(df_mental$`Age`)
 
 dev.off()
 
-jpeg("~/Documents/systematic_review_papers/followup_time_histogram.jpg", width = 1200, height = 900, res = 150)
+jpeg("~/followup_time_histogram.jpg", width = 1200, height = 900, res = 150)
 
 hist(df_mental$`Follow_up_time`,
      main = "Distribution of Average Follow Up Time (Years)",
@@ -791,7 +760,7 @@ exp(res_above_10$ci.lb)
 exp(res_above_10$ci.ub)
 ```
 
-Create bubble plots
+Create bubble plots to show meta regression results
 
 ```{r}
 # Random-effects meta-regression
@@ -828,6 +797,7 @@ ggsave("~/Downloads/meta_regression_QA.png",
        dpi = 300)
 
 ```
+## calculator PAF
 
 ```{r}
 OR_needed_df
